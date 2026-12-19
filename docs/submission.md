@@ -33,7 +33,7 @@ After the required Azure and GitHub setup is complete, an application engineer c
 | Development and production infrastructure | `environments/dev/` and `environments/prod/` |
 | Application configuration and workflow caller | `configs/` and `.github/workflows/pipeline.yaml` in the application-team repository |
 | CI, reusable deployment, and destroy workflows | `.github/workflows/` in the platform repository |
-| Setup, design, security, and validation documentation | `docs/` in the platform repository |
+| Submission and deployment setup | `docs/submission.md`, `docs/submission.pdf`, and `docs/deployment-guide.md` |
 | Real Azure plan output | **PENDING**; see the plan evidence status below |
 
 ## 5. GitHub Repositories
@@ -48,15 +48,13 @@ Both repository pages are public and were verified:
 **Environment:** Development (`dev`)
 
 **Status:** **PENDING**. No plan was generated; no Azure resource-change summary is available, and no Terraform apply was run.
-**Evidence:** The [plan evidence guide](evidence/README.md) records the blocker and explains how to capture a real, sanitised plan. There is no plan output file yet, so no plan link or resource counts are claimed.
-
-The published caller workflow run reached Azure Login and failed because the required OIDC client and tenant credentials were unavailable: [workflow run](https://github.com/rahulxduo/app-team-infra-pipeline/actions/runs/50450169203).
+**Evidence:** No plan output file exists, so no resource counts are claimed. The [caller workflow run](https://github.com/rahulxduo/app-team-infra-pipeline/actions/runs/50450169203) records the Azure Login failure.
 
 ## 7. Testing and Validation
 
 - **GitHub Actions platform CI: Passed.** The [CI run](https://github.com/rahulxduo/azure-platform-infra/actions/runs/50450670477) completed successfully, including formatting, Terraform validation, mocked module tests, linting, security scanning, and the documentation job.
 - **GitHub Actions Azure plan: Blocked.** The caller workflow failed at Azure Login because required OIDC credentials are not configured. No cloud plan was produced.
-- **Local Terraform validation: Blocked.** The recorded [validation report](validation-report.md) says Terraform and the optional local validation tools were not installed when checked.
+- **Local Terraform validation: Blocked.** Terraform and the optional local validation tools were not installed when checked.
 - The successful CI run reported a non-blocking warning that `output-check` is not a supported input for the Terraform documentation action. The run succeeded, but strict documentation-difference checking should be corrected and rerun.
 
 ## 8. Security and Best Practices
