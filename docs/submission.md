@@ -33,7 +33,7 @@ After the required Azure and GitHub setup is complete, an application engineer c
 | Development and production infrastructure | `environments/dev/` and `environments/prod/` |
 | Application configuration and workflow caller | `configs/` and `.github/workflows/pipeline.yaml` in the application-team repository |
 | CI, reusable deployment, and destroy workflows | `.github/workflows/` in the platform repository |
-| Submission and deployment setup | `docs/submission.md`, `docs/submission.pdf`, and `docs/deployment-guide.md` |
+| Submission and deployment setup | `docs/submission.md`, `docs/submission.pdf`, `docs/github-actions-execution-guide.docx`, and `docs/deployment-guide.md` |
 | Real Azure plan output | **PENDING**; see the plan evidence status below |
 
 ## 5. GitHub Repositories
@@ -59,7 +59,7 @@ Both repository pages are public and were verified:
 
 ## 8. Security and Best Practices
 
-The code configures GitHub OIDC instead of client secrets, limits workflow permissions, validates workflow inputs, blocks public SSH CIDRs, disables VM password authentication, omits a VM public IP, and secures Blob access. The backend uses Azure AD authentication and separate state keys. These are implemented configuration choices; successful Azure authentication and deployment have not yet been demonstrated.
+Configured controls include GitHub OIDC, limited workflow permissions, validated inputs, key-only SSH, no VM public IP, and private storage. The backend uses Azure AD authentication with separate state keys. Azure authentication and deployment have not yet been demonstrated.
 
 ## 9. Cost Optimisation
 
@@ -74,10 +74,22 @@ Development uses a small `Standard_B1s` VM and `Standard_LRS` storage. Public IP
 
 ## 11. Setup Assumptions and Limitations
 
-Before a real plan or deployment, an Azure subscription and remote state storage must be available; Microsoft Entra federated credentials and the required GitHub Environment secrets must be configured; and each environment's SSH public-key placeholder must be replaced with a real public key. The Storage Account name must be globally available, and the selected VM size and image must be available in the chosen region. The application Storage Account denies network traffic by default, so the runner also needs an approved path to create its Blob container, such as a private runner or an explicitly allowed source. The [deployment guide](deployment-guide.md) documents these setup steps.
+Before a real plan, an active Azure subscription, remote state storage, Entra ID federated credentials, GitHub Environment secrets, and valid SSH public keys are required. The Storage Account name must be globally unique, and the VM size and image must be available in the region. The application Storage Account blocks network traffic by default, so the runner needs an approved path to create its Blob container. See the [deployment guide](deployment-guide.md).
 
-No live Azure plan or deployment has been completed. Separate production subscriptions, Azure Policy, private endpoints, stronger state isolation, and immutable SHA pinning for all third-party actions are possible enterprise improvements, not claims about completed deployment.
+I tried Azure Free Account registration three times. Each time, INR 2 was debited for verification, but registration returned to the sign-up page without activating a subscription. OIDC credentials and GitHub Environment secrets therefore remain unconfigured. The caller workflow stopped at Azure sign-in before Terraform ran. This is the observed subscription/OIDC setup blocker, not a Terraform or workflow-code failure. With an active subscription and required access, I can configure OIDC and rerun the dev plan; its actual result will be reported.
+
+Future enterprise improvements include separate production subscriptions, Azure Policy, private endpoints, stronger state isolation, and SHA-pinned third-party actions.
 
 ## 12. Conclusion
 
 The repository demonstrates reusable Terraform, separated environment configuration, security-focused defaults, automated checks, and a platform workflow that application teams can use without owning Terraform internals. A live Azure plan remains the main outstanding assessment item.
+
+## 13. GitHub Actions Execution Guide
+
+- **Module checks:** The platform repository's `Module and Environment CI` workflow runs automatically for relevant pull requests and pushes to `main`. It is not a manual workflow.
+- **Request a development plan:** In the application-team repository, open **Actions → Azure Infrastructure Pipeline → Run workflow**. Select branch `main`, environment `dev`, and operation `plan`. A pull request changing environment configuration also runs a plan automatically.
+- **Review the result:** Open the run, inspect its steps and plan summary, and review the plan before requesting any apply. Pull requests never apply infrastructure.
+- **Request an apply:** Use operation `apply` only after Azure OIDC and remote state are configured and the plan is approved. Production waits for required reviewers in the `prod` GitHub Environment.
+- **Clean up:** Use **Controlled Terraform Destroy** in the platform repository only when cleanup is intended. It requires typed confirmation; production also has an explicit guard and approval gate.
+
+For this submission, the live Azure plan is still pending because the caller workflow stopped at Azure sign-in when required OIDC credentials were unavailable.
