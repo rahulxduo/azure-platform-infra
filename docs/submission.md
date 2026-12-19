@@ -1,9 +1,3 @@
-# Azure DevOps Technical Challenge
-
-**Candidate:** Rahul Saggam
-
-**Submission:** Azure infrastructure using Terraform and GitHub Actions
-
 ## 1. Project Overview
 
 The challenge is to create reusable Terraform for Azure networking, use it in development and production, add supporting resources, and provide clear tests and deployment automation.
