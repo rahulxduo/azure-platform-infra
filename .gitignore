@@ -1,0 +1,38 @@
+# Terraform local state and cache
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+tfplan.*
+plan-summary-*.txt
+
+# Crash logs
+crash.log
+crash.*.log
+
+# Local override files
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Sensitive variable files (keep examples explicitly allowed)
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+
+# Keys, certificates, and local env files
+*.pem
+*.key
+*.pfx
+.env
+.env.*
+
+# macOS / editor metadata
+.DS_Store
+.vscode/
+.idea/
+
+# Keep provider dependency lock files under version control
+!.terraform.lock.hcl

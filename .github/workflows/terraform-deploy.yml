@@ -1,0 +1,315 @@
+name: Reusable Azure Terraform Deployment
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "Target environment ('dev' or 'prod')."
+        required: true
+        type: string
+      tfvars_path:
+        description: "Relative path to the tfvars file in the caller repo (e.g., configs/dev.tfvars)."
+        required: true
+        type: string
+      infra_ref:
+        description: "Git branch, tag, or commit SHA of azure-platform-infra to execute. Pin to a tag or SHA in production."
+        required: false
+        type: string
+        default: "main"
+      operation:
+        description: "Terraform operation to execute ('plan' or 'apply'). PR events always run plan-only."
+        required: false
+        type: string
+        default: "plan"
+      platform_repository:
+        description: "Explicit owner/repo for azure-platform-infra. Defaults to DEFAULT_PLATFORM_REPO configured below."
+        required: false
+        type: string
+        default: ""
+
+permissions: {}
+
+env:
+  TERRAFORM_VERSION: "1.9.8"
+  # Replace <YOUR_GITHUB_ORG_OR_USER> with your real GitHub org or username after publishing.
+  # Never rely on github.action_repository inside workflow_call reusable workflows.
+  DEFAULT_PLATFORM_REPO: "rahulxduo/azure-platform-infra"
+
+concurrency:
+  group: terraform-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  validate-inputs:
+    name: Validate Workflow Inputs
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      environment: ${{ steps.check.outputs.environment }}
+      tfvars_path: ${{ steps.check.outputs.tfvars_path }}
+      infra_ref: ${{ steps.check.outputs.infra_ref }}
+      operation: ${{ steps.check.outputs.operation }}
+      platform_repo: ${{ steps.check.outputs.platform_repo }}
+    steps:
+      - name: Validate and sanitize inputs
+        id: check
+        env:
+          INPUT_ENV: ${{ inputs.environment }}
+          INPUT_TFVARS: ${{ inputs.tfvars_path }}
+          INPUT_INFRA_REF: ${{ inputs.infra_ref }}
+          INPUT_OPERATION: ${{ inputs.operation }}
+          INPUT_PLATFORM_REPO: ${{ inputs.platform_repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME_VAL: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+
+          # 1. Validate environment
+          if [[ "${INPUT_ENV}" != "dev" && "${INPUT_ENV}" != "prod" ]]; then
+            echo "::error::Invalid environment '${INPUT_ENV}'. Allowed values: dev, prod."
+            exit 1
+          fi
+
+          # 2. Validate operation
+          if [[ "${INPUT_OPERATION}" != "plan" && "${INPUT_OPERATION}" != "apply" ]]; then
+            echo "::error::Invalid operation '${INPUT_OPERATION}'. Allowed values: plan, apply."
+            exit 1
+          fi
+
+          # 3. Validate tfvars path (prevent path traversal and cross-environment mixups)
+          if [[ "${INPUT_TFVARS}" == *".."* ]] || [[ ! "${INPUT_TFVARS}" =~ ^configs/[A-Za-z0-9._-]+\.tfvars$ ]]; then
+            echo "::error::Invalid tfvars_path '${INPUT_TFVARS}'. Expected configs/<name>.tfvars with no path traversal."
+            exit 1
+          fi
+
+          EXPECTED_TFVARS="configs/${INPUT_ENV}.tfvars"
+          if [[ "${INPUT_TFVARS}" != "${EXPECTED_TFVARS}" ]]; then
+            echo "::error::tfvars_path '${INPUT_TFVARS}' does not match expected '${EXPECTED_TFVARS}' for environment '${INPUT_ENV}'."
+            exit 1
+          fi
+
+          # 4. Validate infra_ref
+          if [[ "${INPUT_INFRA_REF}" == *".."* ]] || [[ ! "${INPUT_INFRA_REF}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::Invalid infra_ref '${INPUT_INFRA_REF}'."
+            exit 1
+          fi
+
+          # 5. Resolve and validate explicit platform repository
+          PLATFORM_REPO="${INPUT_PLATFORM_REPO:-$DEFAULT_PLATFORM_REPO}"
+          if [[ "${PLATFORM_REPO}" == *"<"* ]] || [[ ! "${PLATFORM_REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::Invalid or unconfigured platform_repository '${PLATFORM_REPO}'. Pass a valid owner/repo."
+            exit 1
+          fi
+
+          # 6. Enforce PR plan-only policy
+          EFFECTIVE_OP="${INPUT_OPERATION}"
+          if [[ "${EVENT_NAME}" == "pull_request" && "${EFFECTIVE_OP}" == "apply" ]]; then
+            echo "::error::terraform apply is not permitted on pull_request events."
+            exit 1
+          fi
+
+          # 7. Only permit apply from trusted branches/tags
+          if [[ "${EFFECTIVE_OP}" == "apply" ]]; then
+            if [[ "${GITHUB_REF_NAME_VAL}" != "refs/heads/main" && "${GITHUB_REF_NAME_VAL}" != refs/tags/* ]]; then
+              echo "::error::terraform apply is only permitted from refs/heads/main or release tags (current: ${GITHUB_REF_NAME_VAL})."
+              exit 1
+            fi
+          fi
+
+          {
+            echo "environment=${INPUT_ENV}"
+            echo "tfvars_path=${INPUT_TFVARS}"
+            echo "infra_ref=${INPUT_INFRA_REF}"
+            echo "operation=${EFFECTIVE_OP}"
+            echo "platform_repo=${PLATFORM_REPO}"
+          } >> "${GITHUB_OUTPUT}"
+
+  plan:
+    name: Terraform Plan (${{ needs.validate-inputs.outputs.environment }})
+    needs: validate-inputs
+    runs-on: ubuntu-latest
+    # dev uses the 'dev' environment (no reviewer gate).
+    # prod uses 'prod-plan' (read-only OIDC identity, no reviewer gate) so PR plans
+    # do not stall waiting for apply approval while prod apply remains strictly gated.
+    environment: ${{ needs.validate-inputs.outputs.environment == 'prod' && 'prod-plan' || 'dev' }}
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      # In production, pin actions to immutable full commit SHAs.
+      - name: Checkout platform Terraform repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.validate-inputs.outputs.platform_repo }}
+          ref: ${{ needs.validate-inputs.outputs.infra_ref }}
+          path: infra
+
+      - name: Checkout caller app config repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: app-config
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Check Terraform formatting
+        working-directory: infra
+        run: terraform fmt -check -recursive
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Terraform Init and Validate
+        working-directory: infra/environments/${{ needs.validate-inputs.outputs.environment }}
+        env:
+          TF_STATE_RG: ${{ secrets.TF_STATE_RESOURCE_GROUP }}
+          TF_STATE_SA: ${{ secrets.TF_STATE_STORAGE_ACCOUNT }}
+          TF_STATE_CONTAINER: ${{ secrets.TF_STATE_CONTAINER }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          ARM_USE_OIDC: "true"
+        run: |
+          set -euo pipefail
+          terraform init -input=false \
+            -backend-config="resource_group_name=${TF_STATE_RG}" \
+            -backend-config="storage_account_name=${TF_STATE_SA}" \
+            -backend-config="container_name=${TF_STATE_CONTAINER}"
+          terraform validate
+
+      - name: Terraform Plan
+        working-directory: infra/environments/${{ needs.validate-inputs.outputs.environment }}
+        env:
+          TARGET_ENV: ${{ needs.validate-inputs.outputs.environment }}
+          TFVARS_FILE: ${{ needs.validate-inputs.outputs.tfvars_path }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          ARM_USE_OIDC: "true"
+        run: |
+          set -euo pipefail
+          TFVARS_ABS="${GITHUB_WORKSPACE}/app-config/${TFVARS_FILE}"
+          if [[ ! -f "${TFVARS_ABS}" ]]; then
+            echo "::error::tfvars file not found at ${TFVARS_ABS}."
+            exit 1
+          fi
+
+          terraform plan -input=false -no-color -lock-timeout=5m \
+            -var-file="${TFVARS_ABS}" \
+            -out=tfplan
+
+          # Export redacted human-readable summary only (never upload binary tfplan).
+          PLAN_OUT="${GITHUB_WORKSPACE}/plan-summary-${TARGET_ENV}.txt"
+          terraform show -no-color tfplan > "${PLAN_OUT}"
+
+          {
+            echo "### Terraform Plan Summary (\`${TARGET_ENV}\`)"
+            echo ""
+            echo "Sensitive values are masked by Terraform. Review full output in the uploaded artifact."
+            echo '```text'
+            tail -n 60 "${PLAN_OUT}"
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload redacted plan summary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-summary-${{ needs.validate-inputs.outputs.environment }}-${{ github.run_id }}
+          path: plan-summary-${{ needs.validate-inputs.outputs.environment }}.txt
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Remove local binary plan file
+        if: always()
+        working-directory: infra/environments/${{ needs.validate-inputs.outputs.environment }}
+        run: rm -f tfplan
+
+  apply:
+    name: Terraform Apply (${{ needs.validate-inputs.outputs.environment }})
+    needs: [validate-inputs, plan]
+    if: >-
+      needs.validate-inputs.outputs.operation == 'apply' &&
+      github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+    runs-on: ubuntu-latest
+    # Bind GitHub Environment so 'prod' enforces required reviewers before apply runs.
+    environment: ${{ needs.validate-inputs.outputs.environment }}
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout platform Terraform repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.validate-inputs.outputs.platform_repo }}
+          ref: ${{ needs.validate-inputs.outputs.infra_ref }}
+          path: infra
+
+      - name: Checkout caller app config repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: app-config
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Terraform Init, Validate, Plan, and Apply
+        working-directory: infra/environments/${{ needs.validate-inputs.outputs.environment }}
+        env:
+          TFVARS_FILE: ${{ needs.validate-inputs.outputs.tfvars_path }}
+          TF_STATE_RG: ${{ secrets.TF_STATE_RESOURCE_GROUP }}
+          TF_STATE_SA: ${{ secrets.TF_STATE_STORAGE_ACCOUNT }}
+          TF_STATE_CONTAINER: ${{ secrets.TF_STATE_CONTAINER }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          ARM_USE_OIDC: "true"
+        run: |
+          set -euo pipefail
+          TFVARS_ABS="${GITHUB_WORKSPACE}/app-config/${TFVARS_FILE}"
+          if [[ ! -f "${TFVARS_ABS}" ]]; then
+            echo "::error::tfvars file not found at ${TFVARS_ABS}."
+            exit 1
+          fi
+
+          terraform init -input=false \
+            -backend-config="resource_group_name=${TF_STATE_RG}" \
+            -backend-config="storage_account_name=${TF_STATE_SA}" \
+            -backend-config="container_name=${TF_STATE_CONTAINER}"
+          terraform validate
+
+          # Re-plan immediately after approval so no stale binary plan crosses job boundaries.
+          terraform plan -input=false -no-color -lock-timeout=5m \
+            -var-file="${TFVARS_ABS}" \
+            -out=tfplan
+
+          terraform apply -input=false -no-color -lock-timeout=5m -auto-approve tfplan
+
+      - name: Remove local binary plan file
+        if: always()
+        working-directory: infra/environments/${{ needs.validate-inputs.outputs.environment }}
+        run: rm -f tfplan

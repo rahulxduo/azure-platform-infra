@@ -1,0 +1,156 @@
+name: Controlled Terraform Destroy
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment to destroy"
+        required: true
+        type: choice
+        options:
+          - dev
+          - prod
+      confirm_destroy:
+        description: "Type DESTROY-dev or DESTROY-prod to confirm destructive action"
+        required: true
+        type: string
+      config_repository:
+        description: "Application config repository (owner/repo) containing configs/<env>.tfvars"
+        required: true
+        type: string
+        default: "rahulxduo/app-team-infra-pipeline"
+      config_ref:
+        description: "Git ref of the config repository"
+        required: true
+        type: string
+        default: "main"
+      infra_ref:
+        description: "Git ref of azure-platform-infra"
+        required: true
+        type: string
+        default: "main"
+
+permissions: {}
+
+env:
+  TERRAFORM_VERSION: "1.9.8"
+
+concurrency:
+  group: terraform-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    name: Safety Checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Verify explicit destroy confirmation
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+          CONFIRM_STR: ${{ inputs.confirm_destroy }}
+          CONFIG_REPO: ${{ inputs.config_repository }}
+          CONFIG_REF: ${{ inputs.config_ref }}
+          INFRA_REF: ${{ inputs.infra_ref }}
+          ALLOW_PROD_DESTROY: ${{ vars.ALLOW_PROD_DESTROY }}
+        run: |
+          set -euo pipefail
+
+          EXPECTED="DESTROY-${TARGET_ENV}"
+          if [[ "${CONFIRM_STR}" != "${EXPECTED}" ]]; then
+            echo "::error::Confirmation mismatch. Expected '${EXPECTED}', got '${CONFIRM_STR}'."
+            exit 1
+          fi
+
+          if [[ "${TARGET_ENV}" == "prod" && "${ALLOW_PROD_DESTROY}" != "true" ]]; then
+            echo "::error::Production destroy is blocked unless repository variable ALLOW_PROD_DESTROY is explicitly set to 'true'."
+            exit 1
+          fi
+
+          if [[ "${CONFIG_REPO}" == *"<"* ]] || [[ ! "${CONFIG_REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::Invalid or unconfigured config_repository '${CONFIG_REPO}'."
+            exit 1
+          fi
+
+          if [[ "${CONFIG_REF}" == *".."* ]] || [[ ! "${CONFIG_REF}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::Invalid config_ref '${CONFIG_REF}'."
+            exit 1
+          fi
+
+          if [[ "${INFRA_REF}" == *".."* ]] || [[ ! "${INFRA_REF}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::Invalid infra_ref '${INFRA_REF}'."
+            exit 1
+          fi
+
+  destroy:
+    name: Destroy (${{ inputs.environment }})
+    needs: guard
+    runs-on: ubuntu-latest
+    # Requires GitHub Environment approval (especially for prod).
+    environment: ${{ inputs.environment }}
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout platform Terraform repo
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.infra_ref }}
+          path: infra
+
+      - name: Checkout app config repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.config_repository }}
+          ref: ${{ inputs.config_ref }}
+          path: app-config
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Terraform Init, Destroy Plan, and Destroy
+        working-directory: infra/environments/${{ inputs.environment }}
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+          TF_STATE_RG: ${{ secrets.TF_STATE_RESOURCE_GROUP }}
+          TF_STATE_SA: ${{ secrets.TF_STATE_STORAGE_ACCOUNT }}
+          TF_STATE_CONTAINER: ${{ secrets.TF_STATE_CONTAINER }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          ARM_USE_OIDC: "true"
+        run: |
+          set -euo pipefail
+          TFVARS_ABS="${GITHUB_WORKSPACE}/app-config/configs/${TARGET_ENV}.tfvars"
+          if [[ ! -f "${TFVARS_ABS}" ]]; then
+            echo "::error::tfvars file not found at ${TFVARS_ABS}."
+            exit 1
+          fi
+
+          terraform init -input=false \
+            -backend-config="resource_group_name=${TF_STATE_RG}" \
+            -backend-config="storage_account_name=${TF_STATE_SA}" \
+            -backend-config="container_name=${TF_STATE_CONTAINER}"
+
+          terraform plan -destroy -input=false -no-color -lock-timeout=5m \
+            -var-file="${TFVARS_ABS}" \
+            -out=tfplan-destroy
+
+          terraform apply -input=false -no-color -lock-timeout=5m -auto-approve tfplan-destroy
+
+      - name: Remove local destroy plan file
+        if: always()
+        working-directory: infra/environments/${{ inputs.environment }}
+        run: rm -f tfplan-destroy

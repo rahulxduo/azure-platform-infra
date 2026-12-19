@@ -1,0 +1,103 @@
+name: Module and Environment CI
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "modules/**"
+      - "environments/**"
+      - ".terraform-docs.yml"
+      - ".github/workflows/module-ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "modules/**"
+      - "environments/**"
+      - ".terraform-docs.yml"
+      - ".github/workflows/module-ci.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: module-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TERRAFORM_VERSION: "1.9.8"
+
+jobs:
+  terraform-checks:
+    name: Format, Validate, Test
+    runs-on: ubuntu-latest
+
+    steps:
+      # In production, pin actions to immutable full commit SHAs.
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Check Terraform formatting
+        run: terraform fmt -check -recursive
+
+      - name: Validate VNet module
+        working-directory: modules/azure-vnet
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+
+      - name: Run VNet module unit tests (mocked provider)
+        working-directory: modules/azure-vnet
+        run: terraform test
+
+      - name: Validate dev root module
+        working-directory: environments/dev
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+
+      - name: Validate prod root module
+        working-directory: environments/prod
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+
+  lint-security-docs:
+    name: Lint, Security Scan, Docs Check
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup TFLint
+        uses: terraform-linters/setup-tflint@v6.3.2
+        with:
+          tflint_version: latest
+
+      - name: Run TFLint (recursive)
+        run: |
+          tflint --init
+          tflint --recursive
+
+      - name: Run Trivy IaC security scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: "config"
+          scan-ref: "."
+          format: "table"
+          exit-code: "1"
+          severity: "HIGH,CRITICAL"
+
+      - name: Verify module documentation with terraform-docs
+        uses: terraform-docs/gh-actions@v1.4.1
+        with:
+          working-dir: modules/azure-vnet
+          config-file: ../../.terraform-docs.yml
+          output-file: README.md
+          output-method: inject
+          output-check: true
